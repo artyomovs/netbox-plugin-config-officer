@@ -1,7 +1,8 @@
 name: Release
 
-# Runs when a version tag is pushed (`poetry run cz bump && git push --follow-tags`):
-# builds the package, publishes it to PyPI and creates the GitHub release.
+# Runs when a version tag is pushed, after the version bump is merged into main
+# (CONTRIBUTING.md, Releasing): builds the package, publishes it to PyPI and
+# creates the GitHub release.
 on:
   push:
     tags: ["v*"]

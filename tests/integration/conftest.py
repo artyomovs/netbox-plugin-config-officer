@@ -60,12 +60,16 @@ class FakeNetwork:
     def __init__(self):
         self.unreachable: set[str] = set()
         self.overrides: dict[str, str] = {}  # command -> output, for all hosts
+        self.routes: list = []  # route of each opened session (None = direct)
+        self.checked: list[tuple[str, int]] = []  # (host, port) of each TCP check
 
     def port_is_open(self, host, port, timeout):
+        self.checked.append((host, port))
         return (False, "connection refused") if host in self.unreachable else (True, "port open")
 
-    def open_connection(self, target, transport, port, settings):
+    def open_connection(self, target, transport, port, settings, route=None):
         network = self
+        self.routes.append(route)
 
         class Connection:
             def send_command(self, command):
