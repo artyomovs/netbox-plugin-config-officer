@@ -101,7 +101,12 @@ class DeviceSelection:
             )
         if self.statuses:
             devices = devices.filter(status__in=self.statuses)
-        return devices.distinct().select_related("platform", "primary_ip4").order_by("name")
+        return (
+            devices.distinct()
+            .select_related("platform", "primary_ip4", "site")
+            .prefetch_related("tags")
+            .order_by("name")
+        )
 
 
 @dataclass(frozen=True)
@@ -114,6 +119,8 @@ class DeviceTarget:
     username: str
     password: str = field(repr=False)
     enable_password: str = field(default="", repr=False)
+    site: str = ""  # slug; SSH_ROUTES may match on it
+    tags: tuple[str, ...] = ()  # slugs; SSH_ROUTES may match on them
 
 
 def resolve_driver(platform, settings: PluginSettings) -> tuple[str, str | None]:
@@ -159,5 +166,7 @@ def build_target(device, settings: PluginSettings) -> tuple[DeviceTarget, str | 
         username=credentials.username,
         password=credentials.password,
         enable_password=credentials.enable_password,
+        site=device.site.slug if device.site_id else "",
+        tags=tuple(sorted(tag.slug for tag in device.tags.all())),
     )
     return target, note

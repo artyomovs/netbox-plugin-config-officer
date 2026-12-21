@@ -16,6 +16,7 @@ used and a warning is logged at startup (see ``ConfigOfficerConfig.ready``).
 from __future__ import annotations
 
 import functools
+import ipaddress
 import json
 import logging
 import os
@@ -56,6 +57,8 @@ _SCHEMA: dict[str, tuple[type, Any]] = {
     "SSH_CONFIG_FILE": (str, ""),
     "CONNECT_TIMEOUT": (int, 20),
     "COMMAND_TIMEOUT": (int, 60),
+    "SSH_JUMP_HOSTS": (dict, {}),
+    "SSH_ROUTES": (list[dict], []),
     # Collection runs
     "COLLECTION_CONCURRENCY": (int, 8),
     "COLLECTION_JOB_TIMEOUT": (int, 7200),
@@ -93,6 +96,29 @@ _GIT_REMOTE_SCHEMA: dict[str, tuple[type, Any]] = {
     "AUTHOR": (str, "Netbox <netbox@example.com>"),
 }
 
+#: One entry of SSH_JUMP_HOSTS. Without LOGIN_TEMPLATE the host is a plain SSH jump
+#: host (OpenSSH ProxyJump): the session goes through it and logs in to the device
+#: with the device credentials. With LOGIN_TEMPLATE it is a bastion that logs in to
+#: the device itself (PrivX, CyberArk PSM for SSH, ...): the session ends at the
+#: bastion, with the device named in the login. Hosts are chained with VIA.
+_JUMP_HOST_SCHEMA: dict[str, tuple[type, Any]] = {
+    "HOST": (str, ""),
+    "PORT": (int, 22),
+    "USERNAME": (str, ""),
+    "PRIVATE_KEY_PATH": (str, ""),
+    "KNOWN_HOSTS_FILE": (str, ""),  # empty = the host key is not verified
+    "VIA": (str, ""),  # name of the jump host to reach this one through
+    "LOGIN_TEMPLATE": (str, ""),
+    "TARGET_USERNAME": (str, ""),  # {target_user}; empty = DEVICE_USERNAME
+    "ESCAPE_PERCENT": (str, "auto"),  # write '%' as '%%' (OpenSSH >= 10.0p2): auto/yes/no
+}
+_ESCAPE_PERCENT_VALUES = ("auto", "yes", "no")
+#: Placeholders a LOGIN_TEMPLATE may use.
+LOGIN_TEMPLATE_FIELDS = ("target_user", "target_host", "target_port", "device", "jump_user")
+_ROUTE_KEYS = ("VIA", "PREFIXES", "SITES", "TAGS", "DEVICES")
+#: SSH_ROUTE value (per device) / VIA value (in SSH_ROUTES) for "no jump host".
+DIRECT = "direct"
+
 # Keys people commonly set by mistake, with a hint that explains what to do instead.
 _KNOWN_MISTAKES = {
     "NETBOX_DEVICES_CONFIGS_REPO_DIR": (
@@ -127,6 +153,55 @@ class GitRemoteSettings:
 
 
 @dataclass(frozen=True)
+class JumpHost:
+    name: str
+    host: str
+    port: int
+    username: str
+    private_key_path: str
+    known_hosts_file: str
+    via: str
+    login_template: str
+    target_username: str
+    escape_percent: str
+
+    @property
+    def is_bastion(self) -> bool:
+        """The session ends here; the bastion logs in to the device itself."""
+        return bool(self.login_template)
+
+    def describe(self) -> str:
+        return f"{self.name} ({self.host}:{self.port})"
+
+
+@dataclass(frozen=True)
+class RouteRule:
+    """First matching rule picks the jump host. Criteria are ANDed; values within one ORed."""
+
+    via: str  # jump host name, or DIRECT
+    prefixes: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
+    sites: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    devices: tuple[str, ...] = ()
+
+    def matches(self, name: str, address: str, site: str, tags: tuple[str, ...]) -> bool:
+        if self.devices and name not in self.devices:
+            return False
+        if self.sites and site not in self.sites:
+            return False
+        if self.tags and not set(self.tags) & set(tags):
+            return False
+        if self.prefixes:
+            try:
+                ip = ipaddress.ip_address(address)
+            except ValueError:
+                return False
+            if not any(ip in prefix for prefix in self.prefixes if prefix.version == ip.version):
+                return False
+        return True
+
+
+@dataclass(frozen=True)
 class DeviceCredentials:
     username: str
     password: str
@@ -148,6 +223,8 @@ class PluginSettings:
     ssh_config_file: str
     connect_timeout: int
     command_timeout: int
+    jump_hosts: dict[str, JumpHost]
+    routes: tuple[RouteRule, ...]
     # Collection runs
     collection_concurrency: int
     collection_job_timeout: int
@@ -195,6 +272,35 @@ class PluginSettings:
             enable_password=override.get("DEVICE_ENABLE_PASSWORD", self.device_enable_password),
             port=int(override.get("DEVICE_SSH_PORT", self.device_ssh_port)),
         )
+
+    def jump_chain(self, name: str) -> tuple[JumpHost, ...]:
+        """``name`` and the hosts it is reached through, in connection order (first hop first).
+
+        Chains are validated when the settings are loaded, so this cannot loop.
+        """
+        chain: list[JumpHost] = []
+        while name:
+            jump = self.jump_hosts[name]
+            chain.insert(0, jump)
+            name = jump.via
+        return tuple(chain)
+
+    def jump_host_for(
+        self, name: str, address: str, site: str = "", tags: tuple[str, ...] = ()
+    ) -> str | None:
+        """Name of the jump host a device is reached through, or None (direct).
+
+        ``DEVICE_SPECIFIC_CONF[name]["SSH_ROUTE"]`` wins over ``SSH_ROUTES``.
+        """
+        override = (self.device_specific_conf.get(name) or {}).get("SSH_ROUTE")
+        if override in self.jump_hosts:
+            return override
+        if override == DIRECT:
+            return None
+        for rule in self.routes:
+            if rule.matches(name, address, site, tags):
+                return None if rule.via == DIRECT else rule.via
+        return None
 
     def log_warnings(self) -> None:
         for message in self.warnings:
@@ -257,7 +363,23 @@ def _to_dict(value: Any) -> dict:
     return dict(value)
 
 
-_COERCERS = {bool: _to_bool, int: _to_int, str: _to_str, list: _to_list, dict: _to_dict}
+def _to_records(value: Any) -> list[dict]:
+    """A list of dicts, or a JSON array of objects (environment variables)."""
+    if isinstance(value, str):
+        value = _parse_json(value, list)
+    if not isinstance(value, list | tuple) or not all(isinstance(v, Mapping) for v in value):
+        raise _InvalidValue(f"expected a list of dicts, got {value!r}")
+    return [dict(v) for v in value]
+
+
+_COERCERS = {
+    bool: _to_bool,
+    int: _to_int,
+    str: _to_str,
+    list: _to_list,
+    dict: _to_dict,
+    list[dict]: _to_records,
+}
 
 
 def _coerce(value: Any, expected: type) -> Any:
@@ -301,6 +423,116 @@ def _resolve(
     return values
 
 
+def _jump_host(name: str, raw: Any, warnings: list[str]) -> JumpHost | None:
+    """One SSH_JUMP_HOSTS entry, or None (with a warning) if it cannot be used."""
+    label = f"SSH_JUMP_HOSTS[{name!r}]"
+    if not isinstance(raw, Mapping):
+        warnings.append(f"{label} must be a dict; ignored.")
+        return None
+    if name == DIRECT:
+        warnings.append(f"{label}: {DIRECT!r} is reserved (no jump host); ignored.")
+        return None
+    values = _resolve(_JUMP_HOST_SCHEMA, raw, {}, "", f"{label}.", warnings)
+    for key in sorted(raw.keys() - _JUMP_HOST_SCHEMA.keys()):
+        warnings.append(f"Unknown setting '{label}.{key}' is ignored (typo?).")
+    if not values["HOST"]:
+        warnings.append(f"{label}: HOST is empty; jump host ignored.")
+        return None
+    template = values["LOGIN_TEMPLATE"]
+    try:
+        template.format(**dict.fromkeys(LOGIN_TEMPLATE_FIELDS, "x"))
+    except (KeyError, IndexError, ValueError) as exc:
+        warnings.append(
+            f"{label}.LOGIN_TEMPLATE {template!r} is invalid ({exc!r}); "
+            f"placeholders: {', '.join(LOGIN_TEMPLATE_FIELDS)}. Jump host ignored."
+        )
+        return None
+    escape = values["ESCAPE_PERCENT"].strip().lower()
+    if escape not in _ESCAPE_PERCENT_VALUES:
+        warnings.append(f"{label}.ESCAPE_PERCENT must be one of {_ESCAPE_PERCENT_VALUES}.")
+        escape = "auto"
+    if not values["KNOWN_HOSTS_FILE"]:
+        warnings.append(f"{label}: KNOWN_HOSTS_FILE is empty, the host key is not verified.")
+    return JumpHost(
+        name=name,
+        host=values["HOST"],
+        port=values["PORT"],
+        username=values["USERNAME"],
+        private_key_path=values["PRIVATE_KEY_PATH"],
+        known_hosts_file=values["KNOWN_HOSTS_FILE"],
+        via=values["VIA"],
+        login_template=template,
+        target_username=values["TARGET_USERNAME"],
+        escape_percent=escape,
+    )
+
+
+def _chain_problem(name: str, hosts: Mapping[str, JumpHost]) -> str:
+    """Why the VIA chain of ``name`` cannot be used ("" if it can).
+
+    Unknown names, loops, and a bastion in the middle (a bastion ends the session,
+    nothing can be reached *through* it) break a chain.
+    """
+    seen, current = [name], hosts[name].via
+    while current:
+        if current not in hosts:
+            return f"VIA {current!r} is not a usable jump host"
+        if current in seen:
+            return "VIA chain loops: " + " -> ".join([*seen, current])
+        if hosts[current].is_bastion:
+            return f"VIA {current!r} is a bastion (LOGIN_TEMPLATE); it cannot be a hop"
+        seen.append(current)
+        current = hosts[current].via
+    return ""
+
+
+def _jump_hosts(configured: Mapping, warnings: list[str]) -> dict[str, JumpHost]:
+    """Parse SSH_JUMP_HOSTS; drop (with a warning) hosts that cannot be used."""
+    parsed = {}
+    for name, raw in configured.items():
+        jump = _jump_host(str(name), raw, warnings)
+        if jump is not None:
+            parsed[jump.name] = jump
+    usable = {}
+    for name, jump in parsed.items():
+        problem = _chain_problem(name, parsed)
+        if problem:
+            warnings.append(f"SSH_JUMP_HOSTS[{name!r}]: {problem}; jump host ignored.")
+        else:
+            usable[name] = jump
+    return usable
+
+
+def _routes(
+    configured: list[dict], jump_hosts: Mapping, warnings: list[str]
+) -> tuple[RouteRule, ...]:
+    rules = []
+    for index, raw in enumerate(configured):
+        label = f"SSH_ROUTES[{index}]"
+        for key in sorted(raw.keys() - set(_ROUTE_KEYS)):
+            warnings.append(f"Unknown setting '{label}.{key}' is ignored (typo?).")
+        via = str(raw.get("VIA") or DIRECT)
+        if via != DIRECT and via not in jump_hosts:
+            warnings.append(f"{label}: VIA {via!r} is not a usable jump host; rule ignored.")
+            continue
+        try:
+            lists = {key: _to_list(raw.get(key) or []) for key in _ROUTE_KEYS[1:]}
+            prefixes = tuple(ipaddress.ip_network(p, strict=False) for p in lists["PREFIXES"])
+        except (_InvalidValue, ValueError) as exc:
+            warnings.append(f"{label}: {exc}; rule ignored.")
+            continue
+        rules.append(
+            RouteRule(
+                via=via,
+                prefixes=prefixes,
+                sites=tuple(lists["SITES"]),
+                tags=tuple(lists["TAGS"]),
+                devices=tuple(lists["DEVICES"]),
+            )
+        )
+    return tuple(rules)
+
+
 def load_settings(plugin_config: Mapping | None, environ: Mapping | None = None) -> PluginSettings:
     """Build :class:`PluginSettings` from a PLUGINS_CONFIG dict and an environment mapping.
 
@@ -319,6 +551,16 @@ def load_settings(plugin_config: Mapping | None, environ: Mapping | None = None)
         "GIT_REMOTE.",
         warnings,
     )
+
+    jump_hosts = _jump_hosts(values["SSH_JUMP_HOSTS"], warnings)
+    routes = _routes(values["SSH_ROUTES"], jump_hosts, warnings)
+    for name, override in values["DEVICE_SPECIFIC_CONF"].items():
+        route = (override or {}).get("SSH_ROUTE") if isinstance(override, Mapping) else None
+        if route is not None and route != DIRECT and route not in jump_hosts:
+            warnings.append(
+                f"DEVICE_SPECIFIC_CONF[{name!r}].SSH_ROUTE {route!r} is not a usable jump host; "
+                "SSH_ROUTES decide for this device."
+            )
 
     for key in sorted(plugin_config.keys() - _SCHEMA.keys()):
         hint = _KNOWN_MISTAKES.get(key, "Unknown setting {key!r} is ignored (typo?).")
@@ -369,6 +611,8 @@ def load_settings(plugin_config: Mapping | None, environ: Mapping | None = None)
         ssh_config_file=values["SSH_CONFIG_FILE"],
         connect_timeout=values["CONNECT_TIMEOUT"],
         command_timeout=values["COMMAND_TIMEOUT"],
+        jump_hosts=jump_hosts,
+        routes=routes,
         collection_concurrency=concurrency,
         collection_job_timeout=max(values["COLLECTION_JOB_TIMEOUT"], 60),
         result_retention_days=max(values["RESULT_RETENTION_DAYS"], 0),

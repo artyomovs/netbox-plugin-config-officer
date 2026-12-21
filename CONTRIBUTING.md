@@ -51,26 +51,62 @@ docs: describe the webhook payload
 
 Other types: `test`, `ci`, `build`, `refactor`, `chore`. A breaking change gets a `!` (`feat!: ...`) or a `BREAKING CHANGE:` line in the body. The commit types decide the next version number and become the changelog.
 
+## Making a change
+
+`main` is protected: every change goes through a pull request.
+
+```bash
+git checkout main && git pull
+git checkout -b feat/short-description       # or fix/..., docs/...
+# ... edit, add tests, update README.md if settings or behaviour change ...
+poetry run pytest tests/unit                  # also run by pre-commit
+git add -A
+git commit -m "feat(collection): what the change does"   # Conventional Commits, see above
+git push -u origin feat/short-description
+gh pr create --fill                           # or open the pull request on GitHub
+```
+
+Wait for CI (pre-commit and all tests) to pass, then merge. Only the release pull request below must be merged with a merge commit. If you squash a feature pull request, its title becomes the commit message on `main`, so the title must be a Conventional Commit too: the changelog and the next version are made from it.
+
 ## Releasing
 
-`main` only takes changes through pull requests, so the version bump goes through one too, and the tag is pushed after it is merged:
+A release takes two steps: a pull request with the version bump, then the tag, pushed only after that pull request is merged. The tag starts the release workflow (`.github/workflows/release.yml`).
+
+**1. Check what will be released.** Start from an up-to-date `main` whose last CI run passed:
 
 ```bash
 git checkout main && git pull
+gh run list --branch main --limit 3           # the last CI run must be green
+poetry run cz bump --dry-run                  # the new version and changelog entry
+```
+
+**2. Bump the version on a release branch:**
+
+```bash
 git checkout -b release
-poetry run cz bump --dry-run    # preview the new version and changelog entry
-poetry run cz bump              # update pyproject.toml + CHANGELOG.md, commit, tag vX.Y.Z (locally)
-git push -u origin release      # the branch only - not the tag yet
+poetry run cz bump              # updates pyproject.toml + CHANGELOG.md, commits, tags vX.Y.Z locally
+git show --stat HEAD            # check the new CHANGELOG.md entry
+git push -u origin release      # the branch only, not the tag yet
+gh pr create --fill --title "bump: version X.Y.Z"
 ```
 
-Merge the pull request with **Create a merge commit** (squash or rebase would replace the tagged commit), then:
+To reword the changelog entry: edit CHANGELOG.md, then `git commit --amend --no-edit`, `git tag -f vX.Y.Z` and `git push -f origin release`.
+
+**3. Merge with a merge commit.** Use **Create a merge commit** (or `gh pr merge --merge`). Squash or rebase would replace the tagged commit, and the release workflow refuses a tag that is not on `main`.
+
+**4. Push the tag:**
 
 ```bash
 git checkout main && git pull
-git push origin vX.Y.Z          # GitHub Actions: build, publish to PyPI, create the GitHub release
+git merge-base --is-ancestor vX.Y.Z main && echo "tag is on main"   # must print
+git push origin vX.Y.Z          # builds, publishes to PyPI, creates the GitHub release
+gh run watch                    # follow the release workflow
+git branch -d release && git push origin --delete release
 ```
 
-The release workflow refuses a tag whose commit is not on `main`. If the pull request was squashed or rebased anyway, move the tag onto the merged commit first: `git tag -f vX.Y.Z main`.
+If the pull request was squashed or rebased anyway, move the tag onto the merged commit first: `git tag -f vX.Y.Z main`, then push it.
+
+**5. Check the result:** the new version is on [PyPI](https://pypi.org/project/netbox-plugin-config-officer-2/) and in the GitHub releases, and `pip install netbox-plugin-config-officer-2==X.Y.Z` works.
 
 The version is derived from the commits since the last release (while the plugin is 0.x):
 

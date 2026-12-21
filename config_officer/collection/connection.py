@@ -12,6 +12,9 @@ Connection strategy:
 3. If the SSH port is closed or the SSH session fails and ``TELNET_FALLBACK`` is
    enabled: the same on Telnet port 23.
 
+Devices with a route through jump hosts (``SSH_JUMP_HOSTS`` / ``SSH_ROUTES``, see
+routing.py) are checked at the first hop instead, and never fall back to Telnet.
+
 Every attempt is recorded in :attr:`DeviceOutput.attempts` / :attr:`CollectionError.attempts`,
 which end up in the job log, so it is always visible *why* a device failed.
 """
@@ -26,6 +29,7 @@ from dataclasses import dataclass, field
 from config_officer.choices import CollectFailChoices, TransportChoices
 from config_officer.configuration import PluginSettings
 
+from .routing import Route, bastion_login, route_for, ssh_config_file
 from .targets import DeviceTarget
 
 logger = logging.getLogger(__name__)
@@ -148,7 +152,13 @@ def port_is_open(host: str, port: int, timeout: float) -> tuple[bool, str]:
         return False, str(exc)
 
 
-def open_connection(target: DeviceTarget, transport: str, port: int, settings: PluginSettings):
+def open_connection(
+    target: DeviceTarget,
+    transport: str,
+    port: int,
+    settings: PluginSettings,
+    route: Route | None = None,
+):
     """Open a scrapli session; tests replace this function with a fake."""
     from scrapli.driver.core import IOSXEDriver, IOSXRDriver, NXOSDriver
 
@@ -167,9 +177,34 @@ def open_connection(target: DeviceTarget, transport: str, port: int, settings: P
     }
     if transport == TransportChoices.TRANSPORT_SSH and settings.ssh_config_file:
         kwargs["ssh_config_file"] = settings.ssh_config_file
+    if route is not None:
+        kwargs.update(_route_kwargs(target, route, settings))
     connection = drivers[target.driver](**kwargs)
     connection.open()
     return connection
+
+
+def _route_kwargs(target: DeviceTarget, route: Route, settings: PluginSettings) -> dict:
+    """scrapli arguments that send the session along ``route``."""
+    kwargs: dict = {}
+    bastion = route.bastion
+    if bastion is not None:
+        # The session ends at the bastion: it authenticates NetBox by key and logs in
+        # to the device itself, so the device password is never sent to it.
+        kwargs.update(
+            host=bastion.host,
+            port=bastion.port,
+            auth_username=bastion_login(bastion, target),
+            auth_password="",
+            auth_private_key=bastion.private_key_path,
+            auth_strict_key=bool(bastion.known_hosts_file),
+        )
+        if bastion.known_hosts_file:
+            kwargs["ssh_known_hosts_file"] = bastion.known_hosts_file
+    config = ssh_config_file(route, kwargs.get("host", target.host), settings.ssh_config_file)
+    if config:
+        kwargs["ssh_config_file"] = config
+    return kwargs
 
 
 class CommandRejected(RuntimeError):
@@ -186,11 +221,15 @@ def _send(connection, command: str) -> str:
 
 
 def _run_session(
-    target: DeviceTarget, transport: str, port: int, settings: PluginSettings
+    target: DeviceTarget,
+    transport: str,
+    port: int,
+    settings: PluginSettings,
+    route: Route | None = None,
 ) -> DeviceOutput:
     commands = COMMANDS[target.driver]
     try:
-        connection = open_connection(target, transport, port, settings)
+        connection = open_connection(target, transport, port, settings, route=route)
     except Exception as exc:
         raise _SessionError(CollectFailChoices.FAIL_LOGIN, exc) from exc
 
@@ -238,20 +277,25 @@ def _run_session(
 def collect_output(target: DeviceTarget, settings: PluginSettings) -> DeviceOutput:
     """Connect to ``target`` and return its raw output, or raise :class:`CollectionError`."""
     started = time.monotonic()
+    route = route_for(settings, target)
     plans = [(TransportChoices.TRANSPORT_SSH, target.port)]
-    if settings.telnet_fallback and target.port != 23:
+    if route is None and settings.telnet_fallback and target.port != 23:
         plans.append((TransportChoices.TRANSPORT_TELNET, 23))
 
     attempts: list[str] = []
     session_error: _SessionError | None = None
     for transport, port in plans:
         label = f"{transport} {target.host}:{port}"
-        reachable, explanation = port_is_open(target.host, port, settings.connect_timeout)
+        check_host, check_port = target.host, port
+        if route is not None:  # the device itself may not be reachable from NetBox
+            label += f" {route.describe()}"
+            check_host, check_port = route.first_hop
+        reachable, explanation = port_is_open(check_host, check_port, settings.connect_timeout)
         if not reachable:
             attempts.append(f"{label}: {explanation}")
             continue
         try:
-            output = _run_session(target, transport, port, settings)
+            output = _run_session(target, transport, port, settings, route=route)
         except _SessionError as exc:
             attempts.append(f"{label}: {exc}")
             session_error = exc

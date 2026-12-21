@@ -25,7 +25,7 @@ A [NetBox](https://github.com/netbox-community/netbox) plugin that collects runn
 
 | Plugin version | NetBox version |
 |---|---|
-| 0.2.x | 4.7 (tested with 4.7.2) |
+| 0.2.x and later | 4.7 (tested with 4.7.2) |
 | 0.1.26 | 4.7 (hotfix release of 0.1.25) |
 | 0.1.25 and older | 4.6 and older |
 
@@ -171,6 +171,64 @@ Every setting can be given in `PLUGINS_CONFIG["config_officer"]` or as an enviro
 | `PLATFORM_MAP` | `{}` | NetBox platform slug -> driver, e.g. `{"c9k": "iosxe"}`. Common slugs such as `cisco-ios-xe`, `ios`, `nx-os` are recognised automatically |
 | `SSH_CONFIG_FILE` | empty | OpenSSH config file, e.g. to enable legacy ciphers/kex for old devices |
 | `CONNECT_TIMEOUT` / `COMMAND_TIMEOUT` | `20` / `60` | Seconds |
+| `SSH_JUMP_HOSTS` / `SSH_ROUTES` | `{}` / `[]` | Reach devices through jump hosts or a bastion, see below |
+
+**Jump hosts and bastions**
+
+Devices that NetBox cannot reach directly are collected through hosts named in `SSH_JUMP_HOSTS`. `SSH_ROUTES` decides which device goes through which host. A host is one of two kinds:
+
+- **Jump host** (no `LOGIN_TEMPLATE`): a plain SSH hop (OpenSSH `ProxyJump`). The session ends at the device and logs in with the device credentials.
+- **Bastion** (`LOGIN_TEMPLATE` set): a privileged access gateway such as PrivX or CyberArk PSM for SSH. The session ends at the bastion, the device is named in the login, and the bastion logs in to the device with the credentials it holds. `DEVICE_PASSWORD` is not sent.
+
+Hosts can be chained with `VIA`: a jump host behind another jump host, or a bastion behind jump hosts. A bastion can only be the last host of a chain. The plugin writes the hops to a generated OpenSSH config file, so chains of any length work with the system `ssh`. The TCP check before each session goes to the first hop, and routed devices never fall back to Telnet.
+
+| Key of `SSH_JUMP_HOSTS[<name>]` | Default | Description |
+|---|---|---|
+| `HOST` / `PORT` | required / `22` | Address of the host (PrivX SSH Bastion: port `2222`) |
+| `USERNAME` | empty | Login on the jump host, or the bastion user (`{jump_user}`) |
+| `PRIVATE_KEY_PATH` | empty | Key for this host. Jump hosts are used in batch mode: key authentication only |
+| `KNOWN_HOSTS_FILE` | empty | known_hosts with this host's keys (non-default ports as `[host]:port ...`). Empty = host key not verified (a warning is logged) |
+| `VIA` | empty | Name of the jump host this one is reached through |
+| `LOGIN_TEMPLATE` | empty | Makes the host a bastion. Placeholders: `{target_user}`, `{target_host}` (primary IPv4), `{target_port}`, `{device}` (NetBox name), `{jump_user}` |
+| `TARGET_USERNAME` | empty | `{target_user}`: the account on the device as the bastion knows it; empty = `DEVICE_USERNAME` |
+| `ESCAPE_PERCENT` | `auto` | OpenSSH 10.0p2 and later expand `%` in the login, so it is written as `%%`. `auto` checks `ssh -V`; or `yes` / `no` |
+
+Login templates for common bastions:
+
+| Bastion | `LOGIN_TEMPLATE` |
+|---|---|
+| PrivX | `{target_user}%{target_host}%{jump_user}` |
+| PrivX with an Extender | `{target_user}%<extender>%{target_host}%{target_port}%{jump_user}` |
+| CyberArk PSM for SSH | `{jump_user}@{target_user}@{target_host}` |
+
+`SSH_ROUTES` is a list of rules; the first rule that matches a device decides. `VIA` names a jump host, or `direct` for no jump host. Criteria are combined with AND, values within one criterion with OR, and a rule without criteria matches every device. Devices that match no rule are reached directly.
+
+| Key of a rule | Matches |
+|---|---|
+| `VIA` | (required) jump host name, or `direct` |
+| `PREFIXES` | Primary IP in one of these prefixes |
+| `SITES` / `TAGS` | Site slug / any of these tag slugs |
+| `DEVICES` | Device names |
+
+`DEVICE_SPECIFIC_CONF[<device>]["SSH_ROUTE"]` (a jump host name or `direct`) overrides the rules for one device. Example: switches in two data centres through PrivX, the rest directly, one lab switch through a jump host:
+
+```python
+"SSH_JUMP_HOSTS": {
+    "privx": {
+        "HOST": "privx.example.com", "PORT": 2222, "USERNAME": "svc-netbox",
+        "PRIVATE_KEY_PATH": "/keys/privx", "KNOWN_HOSTS_FILE": "/keys/known_hosts",
+        "LOGIN_TEMPLATE": "{target_user}%{target_host}%{jump_user}", "TARGET_USERNAME": "netops",
+    },
+    "lab-jump": {"HOST": "10.9.0.5", "USERNAME": "netbox", "PRIVATE_KEY_PATH": "/keys/lab",
+                 "KNOWN_HOSTS_FILE": "/keys/known_hosts"},
+},
+"SSH_ROUTES": [
+    {"VIA": "privx", "PREFIXES": ["10.88.0.0/16", "10.92.0.0/16"]},
+],
+"DEVICE_SPECIFIC_CONF": {"lab-sw-01": {"SSH_ROUTE": "lab-jump"}},
+```
+
+In the environment, `CO_SSH_JUMP_HOSTS` and `CO_SSH_ROUTES` take the whole value as JSON.
 
 **Collection runs**
 
@@ -224,6 +282,7 @@ Every setting can be given in `PLUGINS_CONFIG["config_officer"]` or as an enviro
 | `models.py` | Database models: compliance templates, services, rules, assignments, results, schedules |
 | `collection/targets.py` | Which devices a run touches and how to reach them (address, driver, credentials) |
 | `collection/connection.py` | One SSH/Telnet session per device with scrapli; raw command output, no database access |
+| `collection/routing.py` | Jump hosts and bastions: which route a device takes, bastion login names, generated OpenSSH config |
 | `collection/parsers.py` | Command output -> plain dataclasses |
 | `collection/sanitize.py` | Removing secrets from configs |
 | `collection/netbox_sync.py` | Writing device data into NetBox, with a report of what changed |
