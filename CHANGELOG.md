@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.0 (2026-12-21)
+
+### Feat
+
+- **collection**: reach devices through jump hosts and bastions
+
 ## v0.5.1 (2026-11-13)
 
 ### Fix
